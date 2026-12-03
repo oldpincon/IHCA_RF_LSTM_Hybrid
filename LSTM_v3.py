@@ -18,6 +18,9 @@ v4 版本（見 LSTM_v4_預先指定.md，輸出 results_v4<版本>_*）：
   G  F + 生命徵象變化量特徵
   H  F，但 Optuna 以內層驗證 AUC 挑參數
 
+v5 版本（見 時間打亂_預先指定.md，輸出 results_v5<版本>_*）：
+  S  G，但每個視窗內的列順序打亂（負對照：LSTM 看不到時間順序）
+
 資料前處理、外層／內層切分、epoch 數與門檻的決定方式、截斷測試都與 v2 相同
 （直接匯入 LSTM_nested_cv_v2）。測試時每位病人只用最後 10 筆。
 v3 不做 permutation importance 與捷徑探針（v2 已做過，前處理相同）。
@@ -32,6 +35,7 @@ import gc
 import json
 import pickle
 import time
+import zlib
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -69,8 +73,19 @@ VARIANTS = {           # 多視窗、模型（v2 / small）、混合、種子數
     "G": {"multi": False, "model": "small", "hybrid": False, "seeds": N_SEEDS, "delta": True},
     "H": {"multi": False, "model": "small", "hybrid": False, "seeds": N_SEEDS,
           "objective": "auc"},
+    # v5（見 時間打亂_預先指定.md）：G 加上視窗內時間順序打亂
+    "S": {"multi": False, "model": "small", "hybrid": False, "seeds": N_SEEDS, "delta": True,
+          "shuffle": True},
 }
 V4 = {"F", "G", "H"}
+V5 = {"S"}
+
+
+def shuffle_rows(x):
+    """S：打亂視窗內的列順序（只動真實的列，padding 之後才加）。
+    亂數種子由視窗內容決定，同一個視窗在內層、外層、fit 與 transform 都得到相同的順序。"""
+    seed = zlib.crc32(np.ascontiguousarray(x).tobytes())
+    return x[np.random.default_rng(seed).permutation(len(x))]
 
 
 def add_delta(x, cols):
@@ -102,10 +117,12 @@ class Encoder:
     """序列用 v2 的 FoldPreprocessor；混合版另外把摘要特徵做訓練折中位數填補與標準化。
     兩者都只用訓練病人的最後一個視窗 fit（與 v2 相同）。"""
 
-    def __init__(self, hybrid, cols, delta=False):
-        self.hybrid, self.cols, self.delta = hybrid, cols, delta
+    def __init__(self, hybrid, cols, delta=False, shuffle=False):
+        self.hybrid, self.cols, self.delta, self.shuffle = hybrid, cols, delta, shuffle
 
     def _seq(self, X_list):
+        if self.shuffle:                     # S：先打亂順序，變化量再依打亂後的順序計算
+            X_list = [shuffle_rows(x) for x in X_list]
         return [add_delta(x, self.cols) for x in X_list] if self.delta else X_list
 
     def fit(self, X_list):
@@ -184,8 +201,8 @@ def inner_search(cfg, cols, X_full, tr, y, n_trials, seed, max_epochs, patience)
                  .split(np.zeros(len(tr)), y_tr))
     prepared = []
     for itr, iva in inner:
-        enc = Encoder(cfg["hybrid"], cols, cfg.get("delta", False)).fit(
-            [X_full[tr[i]][-MAX_LEN:] for i in itr])
+        enc = Encoder(cfg["hybrid"], cols, cfg.get("delta", False),
+                      cfg.get("shuffle", False)).fit([X_full[tr[i]][-MAX_LEN:] for i in itr])
         wins, yw, ww = training_windows(X_full, tr[itr], y, cfg["multi"])
         Xa = enc.transform(wins)
         Xb = enc.transform([X_full[tr[i]][-MAX_LEN:] for i in iva])
@@ -261,7 +278,8 @@ def main():
     n_seeds = 2 if (a.quick and cfg["seeds"] > 1) else cfg["seeds"]
 
     X, y, ids, nrec, _, cols, _, X_full = load_patients(use_labs, min_records, full=True)
-    tag = (f"v{4 if a.variant in V4 else 3}{a.variant}_{a.analysis}"
+    ver = 5 if a.variant in V5 else 4 if a.variant in V4 else 3
+    tag = (f"v{ver}{a.variant}_{a.analysis}"
            f"{'_quick' if a.quick else ''}")
     print(f"[{tag}] 病人 {len(y)}，IHCA {y.sum()}；特徵 {len(cols)} 個；設定 {cfg}")
 
@@ -294,7 +312,8 @@ def main():
                                                      seed * 10 + f, max_epochs, patience)
             print(f"    參數 {params} | epochs={n_epochs} | 門檻={thr:.3f}")
 
-            enc = Encoder(cfg["hybrid"], cols, cfg.get("delta", False)).fit([X[i] for i in tr])
+            enc = Encoder(cfg["hybrid"], cols, cfg.get("delta", False),
+                          cfg.get("shuffle", False)).fit([X[i] for i in tr])
             wins, yw, ww = training_windows(X_full, tr, y, cfg["multi"])
             Xtr = enc.transform(wins)
             sw = sample_weights(y[tr], yw, ww, params["cw_multiplier"])
